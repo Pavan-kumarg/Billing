@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bill Notebook</title>
+<meta name="claude:search" content="A billing app styled as a ruled notebook. Add items by voice or typing, get page and grand totals, share the bill and make a UPI payment QR.">
+<link href="https://fonts.googleapis.com/css2?family=Kalam:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{--paper:#fffef8;--desk:#8a6f55;--ink:#17367a;--line:#c5d8ee;--margin:#e0707a;color-scheme:light;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--paper:#1b2130;--desk:#0e1118;--ink:#cfe0ff;--line:#334566;--margin:#a04b58;color-scheme:dark}}
+:root[data-theme=dark]{--paper:#1b2130;--desk:#0e1118;--ink:#cfe0ff;--line:#334566;--margin:#a04b58;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--desk);color:var(--ink);font:17px/32px Kalam,"Comic Sans MS",cursive}
+main{max-width:640px;margin:0 auto;padding:16px 12px 24px 44px;min-height:100vh;background:linear-gradient(90deg,transparent 34px,var(--margin) 34px 36px,transparent 36px),repeating-linear-gradient(transparent 0 31px,var(--line) 31px 32px) var(--paper)}
+h1{margin:0;font-size:28px;text-align:center}
+input{font:inherit;color:inherit;background:transparent;border:0;border-bottom:1px dashed var(--margin);width:100%;min-width:0;border-radius:0}
+label{display:flex;gap:8px;white-space:nowrap}
+button,a.btn{font:inherit;color:var(--ink);background:var(--paper);border:2px solid var(--ink);border-radius:12px 4px;padding:2px 10px;cursor:pointer;text-decoration:none}
+button:disabled{opacity:.4}
+:focus-visible{outline:2px solid var(--margin)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+th,td{text-align:left;padding:0 3px;height:32px}
+th{border-bottom:2px solid var(--ink)}
+th:nth-child(2){width:20%}th:nth-child(3){width:28%;text-align:right}
+td input{border:0}
+td:nth-child(3) input{text-align:right}
+tr.sel{background:color-mix(in srgb,var(--margin) 25%,transparent)}
+.num{display:inline-block;width:22px;font-size:12px;cursor:pointer}
+.tot{display:flex;justify-content:space-between;font-weight:700;font-size:21px}
+#qr{background:#fff;padding:10px;width:max-content;margin:8px auto}
+#qr:empty{display:none}
+[hidden]{display:none!important}
+#calc{margin:12px 0}#keys{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:6px}
+#sheet{display:none}#preview img{width:100%;border:1px solid var(--line)}
+@media print{body{background:#fff}main{display:none}#sheet{display:block}#sheet img{width:100%;break-after:page}}
+</style></head><body><main>
+<h1>Bill</h1>
+<div id="head">
+<label>Name:<input data-h="name"></label>
+<label>GSTIN:<input data-h="gstin" maxlength="15"></label>
+<label>Shop name:<input data-h="shop"></label>
+<label>Mobile no:<input data-h="mobile" type="tel"></label>
+<label>UPI ID:<input data-h="upi" placeholder="shop@bank (for QR)"></label>
+</div>
+<div id="say">
+<div class="row"><button id="mic" hidden>🎤 Speak</button><input id="cmd" style="flex:1" placeholder="add 2 sugar 90"><button id="go">Do it</button></div>
+<small>Say: “add 2 soap at 35 each”, “change sugar quantity to 3”, “change item 1 amount to 100”, “remove soap”, “total”.</small>
+</div>
+<div id="msg" role="status"></div>
+<table><thead><tr><th>Item</th><th>Qty</th><th>Amount ₹</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="row"><button id="add">+ Add item</button><button id="del">− Remove selected</button><button id="total">Total</button></div>
+<div class="tot" id="pt" hidden></div>
+<div class="row"><button id="prev">‹ Prev</button><span id="pg"></span><button id="next">Next ›</button><button id="np">New page</button><button id="grand">Grand total</button></div>
+<div class="tot" id="gt" hidden></div>
+<div class="row"><button id="print">Print</button><button id="share">Share</button><button id="wa">WhatsApp</button><button id="gm">Gmail</button><button id="copy">Copy (for Instagram)</button><button id="mk">Generate QR</button><button id="clear">New bill</button></div>
+<div id="qr"></div>
+<div id="preview"></div>
+<details id="calc" open><summary>Calculator</summary>
+<input id="exp" inputmode="decimal" placeholder="e.g. 25*4+10" aria-label="Calculation">
+<div class="tot" id="ans" role="status">= 0</div><div id="keys"></div></details>
+</main><div id="sheet"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),MAX=50,KEY='bill-v1';
+let S={h:{},pages:[[]]},p=0,sel=-1,showT=false,showG=false,armed=false,dl=null;
+try{const s=JSON.parse(localStorage.getItem(KEY));if(s&&s.pages)S=s}catch(e){}
+const r2=n=>Math.round(n*100)/100,money=n=>'₹'+n.toFixed(2),sum=a=>r2(a.reduce((t,i)=>t+(+i.a||0),0)),grand=()=>r2(S.pages.reduce((t,a)=>t+sum(a),0));
+const say=t=>$('msg').textContent=t;
+const blank=()=>({n:'',q:1,r:0,a:0});
+
+function edit(i,k,v){
+ if(k==='n')i.n=v;
+ else{v=Math.max(0,+v||0);
+  if(k==='q'){i.q=v;if(i.r)i.a=r2(v*i.r)}
+  else if(k==='a'){i.a=v;i.r=i.q?v/i.q:0}
+  else{i.r=v;i.a=r2(v*i.q)}}
+}
+function totals(){
+ $('pt').hidden=!showT;$('pt').innerHTML=`<span>Page ${p+1} total</span><span>${money(sum(S.pages[p]))}</span>`;
+ const many=S.pages.length>1;$('grand').hidden=!many;
+ $('gt').hidden=!(showG&&many);$('gt').innerHTML=`<span>Grand total</span><span>${money(grand())}</span>`;
+ $('preview').textContent='';
+ $('qr').textContent='';
+ try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}
+}
+function draw(){
+ const b=$('rows');b.textContent='';
+ S.pages[p].forEach((it,x)=>{
+  const tr=b.insertRow();if(x===sel)tr.className='sel';
+  ['n','q','a'].forEach(k=>{
+   const td=tr.insertCell(),e=document.createElement('input');
+   e.value=it[k];e.setAttribute('aria-label',{n:'Item name',q:'Quantity',a:'Amount'}[k]);
+   if(k!=='n'){e.type='number';e.min=0;e.step='any'}
+   e.onfocus=()=>{sel=x;[...b.rows].forEach((r,j)=>r.className=j===x?'sel':'')};
+   e.oninput=()=>{edit(it,k,e.value);if(k==='q')tr.cells[2].querySelector('input').value=it.a;totals()};
+   if(k==='n'){const s=document.createElement('span');s.className='num';s.textContent=x+1;s.onclick=()=>e.focus();td.style.display='flex';td.append(s)}
+   td.append(e)});
+ });
+ $('pg').textContent=`Page ${p+1}/${S.pages.length} (${S.pages[p].length}/${MAX})`;
+ $('prev').disabled=!p;$('next').disabled=p===S.pages.length-1;
+ totals();
+}
+function push(it){
+ if(S.pages[p].length>=MAX){p=S.pages.findIndex(a=>a.length<MAX);if(p<0)p=S.pages.push([])-1}
+ sel=S.pages[p].push(it)-1;draw();
+}
+function remove(x){S.pages[p].splice(x,1);sel=-1;draw()}
+
+const W='zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' '),T='twenty thirty forty fifty sixty seventy eighty ninety'.split(' ');
+function digits(s){
+ const out=[];let n=null,c=0;
+ const flush=()=>{if(n!==null)out.push(n+c);n=null;c=0};
+ for(const w of s.split(/\s+/)){
+  let v=W.indexOf(w);if(v<0&&T.includes(w))v=(T.indexOf(w)+2)*10;
+  if(v>=0){if(n===null)n=v;else if((n%100===0&&n)||(n%10===0&&n%100>=20&&v<10))n+=v;else{flush();n=v}}
+  else if(w==='hundred'&&n!==null)n*=100;
+  else if(w==='thousand'&&n!==null){c+=n*1000;n=0}
+  else{flush();out.push(w)}
+ }
+ flush();return out.join(' ');
+}
+function find(q){
+ const m=q.match(/^(?:item|number|row)\s*(?:number\s*)?(\d+)$/);
+ if(m)return S.pages[p][m[1]-1]?+m[1]-1:-1;
+ for(const k of [p,...S.pages.keys()]){const x=S.pages[k].findIndex(i=>i.n&&i.n.toLowerCase().includes(q));if(x>=0){p=k;return x}}
+ return -1;
+}
+function run(raw){
+ let s=digits(raw.toLowerCase().replace(/,(?=\d{3})/g,'').replace(/[,!?]|\.(?!\d)|₹|\brupees?\b|\brs\b\.?/g,' ').trim()).replace(/\b(to|for) too\b/,'$1 2');
+ if(!s)return;
+ const F={quantity:'q',qty:'q',amount:'a',price:'a',rate:'r',name:'n'},K='(quantity|qty|amount|price|rate|name)';
+ let m;
+ if(/^grand total/.test(s)){showG=true;showT=true;totals();return say('Grand total '+money(grand()))}
+ if(/^total/.test(s)){showT=true;totals();return say('Page total '+money(sum(S.pages[p])))}
+ if(/^(next|new) page/.test(s)){$(s.startsWith('new')?'np':'next').click();return}
+ if(m=s.match(/^(?:remove|delete)\s+(.+)/)){const x=find(m[1]);if(x<0)return say('Not found: '+m[1]);const n=S.pages[p][x].n;remove(x);return say('Removed '+n)}
+ if(/^(change|update|set|edit)\b/.test(s)){
+  let name,key,val;
+  if(m=s.match(new RegExp(`^\\w+ (?:the )?${K} of (.+?) to (.+)$`)))[,key,name,val]=m;
+  else if(m=s.match(new RegExp(`^\\w+ (.+?) ${K} (?:to )?(.+)$`)))[,name,key,val]=m;
+  else return say('Try: change sugar quantity to 3');
+  const x=find(name);if(x<0)return say('Not found: '+name);
+  if(F[key]!=='n'&&isNaN(parseFloat(val)))return say('I did not catch the number');
+  edit(S.pages[p][x],F[key],F[key]==='n'?val:parseFloat(val));sel=x;draw();return say('Updated '+S.pages[p][x].n);
+ }
+ s=s.replace(/^add\s+/,'');
+ let q,a,r;
+ const take=re=>{let v;s=s.replace(re,(_,n)=>{v=+n;return' '});return v};
+ r=take(/(?:\bat\b|@|\brate\b)\s*([\d.]+)(?:\s*(?:each|per \w+))?/);
+ if(r===undefined)r=take(/([\d.]+)\s*(?:each|per \w+)/);
+ q=take(/\b(?:quantity|qty)\s*([\d.]+)/);
+ a=take(/\b(?:amount|price|for)\s*([\d.]+)/);
+ if(q===undefined){const lead=take(/^\s*([\d.]+)(?:\s*(?:kgs?|kilos?|pieces?|packets?|litres?|x)\b)?/);q=lead}
+ if(a===undefined&&r===undefined)a=take(/([\d.]+)\s*$/);
+ const n=s.replace(/\s+/g,' ').trim();
+ if(!n)return say('Say the item name, for example: add 2 sugar 90');
+ const old=S.pages.flat().find(i=>i.n.toLowerCase()===n&&i.r);
+ const it={n,q:q??1,r:0,a:0};
+ if(a!==undefined)edit(it,'a',a);else edit(it,'r',r??(old?old.r:0));
+ push(it);say(`Added ${it.q} ${n}: ${money(it.a)}${it.a?'':' (type the amount)'}`);
+}
+
+function text(){
+ const h=S.h,L=[h.shop,h.gstin&&'GSTIN: '+h.gstin,h.mobile&&'Mobile: '+h.mobile,h.name&&'Name: '+h.name].filter(Boolean);
+ S.pages.forEach((a,k)=>{if(S.pages.length>1)L.push('-- Page '+(k+1)+' --');a.forEach((i,x)=>L.push(`${x+1}. ${i.n} x ${i.q} = ${money(+i.a)}`));if(S.pages.length>1)L.push('Page total: '+money(sum(a)))});
+ L.push('TOTAL: '+money(grand()));return L.join('\n');
+}
+function qr(){
+ const u=(S.h.upi||'').trim();
+ if(!/^[\w.\-]+@[\w.\-]+$/.test(u)){say('Enter a valid UPI ID at the top first');return}
+ if(!grand()){say('Add items before making a QR');return}
+ if(!window.QRCode){say('QR library did not load. Check your connection.');return}
+ $('qr').textContent='';
+ new QRCode($('qr'),{text:`upi://pay?pa=${u}&pn=${encodeURIComponent(S.h.shop||'Shop')}&am=${grand().toFixed(2)}&cu=INR`,width:200,height:200});
+ say('Scan to pay '+money(grand())+'. Check the payee name before paying.');return true;
+}
+async function copy(){try{await navigator.clipboard.writeText(text());say('Bill copied. Paste it in any app.')}catch(e){say('Copy is blocked here')}}
+
+document.querySelectorAll('[data-h]').forEach(e=>{e.value=S.h[e.dataset.h]||'';e.oninput=()=>{S.h[e.dataset.h]=e.value;totals()}});
+$('go').onclick=()=>{run($('cmd').value);$('cmd').value=''};
+$('cmd').onkeydown=e=>{if(e.key==='Enter')$('go').click()};
+$('add').onclick=()=>{push(blank());$('rows').rows[sel].querySelector('input').focus()};
+$('del').onclick=()=>sel<0?say('Tap an item first'):remove(sel);
+$('total').onclick=()=>{showT=true;totals()};
+$('grand').onclick=()=>{showG=true;totals()};
+$('prev').onclick=()=>{p--;sel=-1;draw()};
+$('next').onclick=()=>{if(p<S.pages.length-1){p++;sel=-1;draw()}};
+$('np').onclick=()=>{if(!S.pages[p].length)return say('This page is still empty');p=S.pages.push([])-1;sel=-1;draw()};
+$('copy').onclick=copy;
+$('mk').onclick=qr;
+$('clear').onclick=()=>{if(!armed){armed=true;say('Tap New bill again to erase all items');setTimeout(()=>armed=false,4000);return}
+ armed=false;S.pages=[[]];S.h.name='';document.querySelector('[data-h=name]').value='';p=0;sel=-1;showT=showG=false;draw();say('New bill started')};
+function pageImage(k){
+ const a=S.pages[k],h=S.h,last=k===S.pages.length-1,q=last&&$('qr').querySelector('canvas');
+ const c=document.createElement('canvas'),H=390+Math.max(a.length,8)*36+(q?250:0);
+ c.width=720;c.height=H;const g=c.getContext('2d');
+ const font=(n,b)=>g.font=`${b?700:400} ${n}px Kalam, cursive`;
+ const line=(x1,y1,x2,y2,col,w=1)=>{g.strokeStyle=col;g.lineWidth=w;g.beginPath();g.moveTo(x1,y1);g.lineTo(x2,y2);g.stroke()};
+ const put=(t,x,y,al='left',max)=>{g.textAlign=al;g.fillText(t,x,y,max)};
+ g.fillStyle='#fffef8';g.fillRect(0,0,720,H);
+ for(let y=80;y<H;y+=36)line(0,y,720,y,'#c5d8ee');
+ line(60,0,60,H,'#e0707a',2);g.fillStyle='#17367a';
+ font(34,1);put('Bill',390,48,'center');font(22);
+ let y=108;
+ [['Name',h.name],['GSTIN',h.gstin],['Shop name',h.shop],['Mobile no',h.mobile]].forEach(([l,v])=>{if(v){put(l+': '+v,75,y,'left',620);y+=36}});
+ y+=18;font(22,1);put('Item',75,y);put('Qty',500,y,'right');put('Amount ₹',695,y,'right');line(70,y+10,700,y+10,'#17367a',2);
+ font(22);a.forEach((i,x)=>{y+=36;put(`${x+1}. ${i.n}`,75,y,'left',340);put(String(i.q),500,y,'right');put((+i.a).toFixed(2),695,y,'right')});
+ y+=54;font(26,1);put(S.pages.length>1?`Page ${k+1} total`:'Total',75,y);put(money(sum(a)),695,y,'right');
+ if(last&&S.pages.length>1){y+=40;put('Grand total',75,y);put(money(grand()),695,y,'right')}
+ if(q){g.fillStyle='#fff';g.fillRect(258,y+18,220,220);g.drawImage(q,268,y+28,200,200)}
+ return c.toDataURL('image/png');
+}
+const images=()=>S.pages.map((_,k)=>pageImage(k));
+const toFile=(u,k)=>new File([Uint8Array.from(atob(u.split(',')[1]),c=>c.charCodeAt(0))],`bill-page-${k+1}.png`,{type:'image/png'});
+const canShare=f=>!!(navigator.canShare&&navigator.canShare({files:f}));
+async function saveImages(f){
+ try{for(const x of f){
+  if(dl)await dl.save({filename:x.name,data:x});
+  else{const e=document.createElement('a');e.href=URL.createObjectURL(x);e.download=x.name;e.click()}}
+  say('Bill image saved. Attach it in your app.')}catch(e){say('Press and hold the bill picture below to share or save it, or take a screenshot')}
+}
+async function shareImages(f){
+ try{await navigator.share({files:f})}catch(e){if(e.name!=='AbortError')saveImages(f)}
+}
+function sendBill(){
+ const urls=images(),f=urls.map(toFile);
+ $('preview').textContent='';
+ urls.forEach(u=>{const i=new Image();i.src=u;i.alt='Bill image';$('preview').append(i)});
+ $('preview').scrollIntoView({behavior:'smooth'});
+ if(canShare(f))shareImages(f);else saveImages(f);
+}
+['share','wa','gm'].forEach(id=>$(id).onclick=sendBill);
+
+$('print').onclick=async()=>{
+ const html=images().map(u=>`<img src="${u}" alt="Bill page">`).join('');
+ if(!window.claude){$('sheet').innerHTML=html;await Promise.all([...$('sheet').querySelectorAll('img')].map(i=>i.decode()));return window.print()}
+ if(!dl)return say('Use Export → PDF from the menu, or host the page to print');
+ try{await dl.save({filename:'bill.html',data:`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bill</title><style>body{max-width:720px;margin:auto}img{width:100%;break-after:page}@media print{button{display:none}}</style><button onclick="print()">Print</button>${html}`});say('Open the saved bill in your browser, then tap Print')}catch(e){say('Bill was not saved')}
+};
+
+function calc(str){
+ const t=str.replace(/[×x]/g,'*').replace(/÷/g,'/').match(/\d*\.?\d+|\S/g)||[];let i=0;
+ const num=()=>{const v=t[i++];if(v==='-')return -num();if(v==='+')return num();if(v==='('){const r=add();if(t[i++]!==')')throw 0;return r}const n=Number(v);if(isNaN(n))throw 0;return n};
+ const mul=()=>{let v=num();while(t[i]==='*'||t[i]==='/')v=t[i++]==='*'?v*num():v/num();return v};
+ const add=()=>{let v=mul();while(t[i]==='+'||t[i]==='-')v=t[i++]==='+'?v+mul():v-mul();return v};
+ const v=add();if(i<t.length||!isFinite(v))throw 0;return r2(v);
+}
+const showAns=()=>{try{$('ans').textContent='= '+($('exp').value?calc($('exp').value):0)}catch(e){$('ans').textContent='= …'}};
+$('exp').oninput=showAns;
+'789/456*123-0.C+'.split('').concat('⌫').forEach(k=>{
+ const b=document.createElement('button');b.textContent=k;
+ b.onclick=()=>{const e=$('exp');e.value=k==='C'?'':k==='⌫'?e.value.slice(0,-1):e.value+k;showAns()};
+ $('keys').append(b);
+});
+
+function mic(start,stop){
+ let on=false;$('mic').hidden=false;
+ const set=v=>{on=v;$('mic').textContent=v?'⏹ Stop':'🎤 Speak'};
+ $('mic').onclick=()=>on?stop():start(set);
+ return set;
+}
+(async()=>{
+ if(window.claude){
+  claude.use('downloads').then(d=>dl=d);
+  const d=await claude.use('dictation');
+  if(d){const set=mic(()=>d.start().catch(()=>say('Microphone not allowed. Type instead.')),()=>d.stop());
+   d.onFinal(e=>run(e.text));d.onState(e=>set(e.state==='listening'))}
+  else say('Mic button unavailable here. Use your keyboard’s 🎤 in the box, or open in Chrome.');
+ }else{
+  const R=window.SpeechRecognition||window.webkitSpeechRecognition;if(!R)return;
+  const rec=new R();rec.lang='en-IN';rec.continuous=true;
+  const set=mic(s=>{rec.start();s(true)},()=>rec.stop());
+  rec.onresult=e=>run(e.results[e.results.length-1][0].transcript);
+  rec.onend=()=>set(false);rec.onerror=()=>say('Microphone unavailable. Type instead.');
+ }
+})();
+draw();
+</script></body></html>
